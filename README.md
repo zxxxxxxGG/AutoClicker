@@ -20,7 +20,7 @@
 
 ## 用法
 
-1. 到 [Releases](../../releases) 页面下载 `连点器.exe`（单文件，免安装）
+1. 到 [Releases](https://github.com/zxxxxxxGG/AutoClicker/releases) 页面下载 `AutoClicker.exe`（单文件，免安装）
 2. 双击运行
 3. 设好频率、按键、触发方式
 4. 按 `F6`（或你自定义的快捷键）开始/停止；也可以直接点「开始」
@@ -59,4 +59,5 @@ pyinstaller --noconfirm --clean --onefile --windowed --name "连点器" ^
 ## 许可
 
 MIT License，见 [LICENSE](LICENSE)。
+
 

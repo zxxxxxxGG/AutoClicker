@@ -1,5 +1,7 @@
 # 运行产生的配置与缓存
 autoclicker_config.json
+# 打包产物走 Release，不进仓库
+连点器.exe
 __pycache__/
 *.pyc
 
@@ -11,3 +13,4 @@ dist/
 # 系统文件
 Thumbs.db
 desktop.ini
+
