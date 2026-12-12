@@ -49,6 +49,7 @@ except Exception:
 
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
 
@@ -240,10 +241,20 @@ class _WCAD(ctypes.Structure):
 def _top_hwnd(root):
     try:
         h = int(root.winfo_id())
-        parent = u32.GetParent(h)
-        return parent or h
+        top = u32.GetAncestor(wt.HWND(h), 2)     # GA_ROOT
+        if top:
+            return int(top)
+        parent = u32.GetParent(wt.HWND(h))
+        return int(parent) if parent else h
     except Exception:
         return 0
+
+
+def _is_win11():
+    try:
+        return sys.getwindowsversion().build >= 22000
+    except Exception:
+        return False
 
 
 def set_blur_behind(hwnd, on, tint=0x99FFFFFF):
@@ -279,6 +290,34 @@ def set_round_corner(hwnd, on=True):
     except Exception:
         pass
     return ok
+
+
+def set_round_region(hwnd, w, h, radius, on=True):
+    """无边框窗口的圆角（Win10/11 通用），靠 SetWindowRgn 裁切。"""
+    try:
+        if not on or radius <= 0:
+            u32.SetWindowRgn(wt.HWND(hwnd), None, True)
+            return True
+        rgn = gdi32.CreateRoundRectRgn(0, 0, int(w) + 1, int(h) + 1,
+                                       int(radius) * 2, int(radius) * 2)
+        u32.SetWindowRgn(wt.HWND(hwnd), rgn, True)
+        return True
+    except Exception:
+        return False
+
+
+def set_app_window(hwnd):
+    """让无边框窗口仍然出现在任务栏 / Alt+Tab 里。"""
+    try:
+        GWL_EXSTYLE = -20
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        ex = u32.GetWindowLongW(wt.HWND(hwnd), GWL_EXSTYLE) & 0xFFFFFFFF
+        ex = (ex | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        u32.SetWindowLongW(wt.HWND(hwnd), GWL_EXSTYLE, ctypes.c_long(ex))
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- 配置
@@ -391,6 +430,7 @@ LAND_W = MARGIN * 2 + COL_W * 2 + GAP          # 横屏总宽
 DESIGN_W = PORT_W
 DESIGN_H = 1160  # 预估总高（用于自动等比缩放）
 HEAD_H = 52          # 顶栏高度
+TITLE_H = 42         # 自绘标题栏高度（替代系统边框）
 SEG_H = 34           # 分段按钮高度
 CARD_PAD = 12        # 卡片内左右留白
 WALL_DIR = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")), "AutoClicker_wall")
@@ -587,6 +627,8 @@ class App:
         self.update_primary_button()
         self.root.attributes("-topmost", self.topmost)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Map>", self._on_map)
+        self.root.after(90, self.apply_window_look)
 
         threading.Thread(target=self.click_loop, daemon=True).start()
         threading.Thread(target=self.hotkey_loop, daemon=True).start()
@@ -620,6 +662,12 @@ class App:
     def _build_all(self):
         self.root.configure(bg=self.T["bg"])
         self.root.title("连点器")
+        # 去掉系统标题栏与老式外框，改由自己画的扁平标题栏
+        try:
+            self.root.overrideredirect(True)
+        except Exception:
+            pass
+        self._build_titlebar()
         self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=self.T["bg"])
         self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
         self.bg_item = self.canvas.create_image(0, 0, anchor="nw")
@@ -628,10 +676,117 @@ class App:
         else:
             self._build_portrait()
         w, h = self.px(self.design_w), self.px(self.cur_h)
+        th = self.px(TITLE_H)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.root.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2),
-                                            max(0, (sh - h) // 2 - self.px(16))))
+        total_h = h + th
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - total_h) // 2 - self.px(10))
+        self.root.geometry("%dx%d+%d+%d" % (w, total_h, x, y))
+        self.canvas.place(x=0, y=th, relwidth=1, height=h)
         self.root.resizable(False, False)
+        self._win_size = (w, total_h)
+
+    # ---------------- 自绘标题栏（Windows 10 扁平风）
+    def _build_titlebar(self):
+        th = self.px(TITLE_H)
+        tb = tk.Frame(self.root, bd=0, highlightthickness=0)
+        self._reg(tb, "titlebar")
+        tb.place(x=0, y=0, relwidth=1, height=th)
+        self.titlebar = tb
+
+        # 左侧：应用色块 + 名称 + 版本
+        dot = tk.Canvas(tb, width=self.px(9), height=self.px(9),
+                        bd=0, highlightthickness=0)
+        self._reg(dot, "titledot")
+        dot.place(x=self.px(16), rely=0.5, anchor="w")
+        dot.create_oval(0, 0, self.px(9), self.px(9), fill=self.T["accent"], outline="")
+
+        t = tk.Label(tb, text="连点器", bd=0, anchor="w")
+        self._reg(t, "titletxt")
+        t.place(x=self.px(31), y=0, height=th)
+
+        v = tk.Label(tb, text="v2.0", bd=0, anchor="w")
+        self._reg(v, "titlever")
+        v.place(x=self.px(88), y=0, height=th)
+
+        # 右侧：最小化 / 关闭
+        for txt, wid, right_pad, role, cmd in (
+                ("─", 44, 44, "titlebtn", self.win_minimize),
+                ("✕", 44, 0, "titleclose", self.on_close)):
+            b = tk.Label(tb, text=txt, bd=0, anchor="center", cursor="hand2")
+            self._reg(b, role)
+            b.place(relx=1.0, x=-self.px(wid + right_pad), y=0,
+                    width=self.px(wid), height=th)
+            b.bind("<Button-1>", lambda e, c=cmd: c())
+            b.bind("<Enter>", lambda e, w=b, r=role: self._tb_hover(w, r, True))
+            b.bind("<Leave>", lambda e, w=b, r=role: self._tb_hover(w, r, False))
+            if role == "titlebtn":
+                self.tb_min = b
+            else:
+                self.tb_close = b
+
+        # 底部一条细分隔线
+        line = tk.Frame(self.root, bd=0, highlightthickness=0)
+        self._reg(line, "titleline")
+        line.place(x=0, y=th - 1, relwidth=1, height=1)
+        self._titleline = line
+
+        # 拖动
+        for w in (tb, t, v):
+            w.bind("<Button-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+
+    def _tb_hover(self, w, role, on):
+        T = self.T
+        try:
+            if role == "titleclose":
+                w.configure(bg=T["danger"] if on else T["bg"],
+                            fg="#ffffff" if on else T["sub"])
+            else:
+                w.configure(bg=T["hover"] if on else T["bg"],
+                            fg=T["fg"] if on else T["sub"])
+        except Exception:
+            pass
+
+    def _drag_start(self, ev):
+        self._drag = (ev.x_root, ev.y_root,
+                      self.root.winfo_x(), self.root.winfo_y())
+
+    def _drag_move(self, ev):
+        d = getattr(self, "_drag", None)
+        if not d:
+            return
+        x0, y0, wx, wy = d
+        self.root.geometry("+%d+%d" % (wx + ev.x_root - x0,
+                                       wy + ev.y_root - y0))
+
+    def win_minimize(self):
+        """最小化按钮：装了托盘就收进托盘，否则走系统最小化。"""
+        try:
+            if self.min_to_tray and HAS_TRAY:
+                self.hide_to_tray()
+                return
+            self.root.overrideredirect(False)
+            self.root.iconify()
+        except Exception:
+            pass
+
+    def _restore_borderless(self):
+        try:
+            if not self.root.overrideredirect():
+                self.root.overrideredirect(True)
+                self.apply_window_look()
+        except Exception:
+            pass
+
+    def _on_map(self, ev=None):
+        if ev is not None and ev.widget is not self.root:
+            return
+        try:
+            if self.root.state() == "normal":
+                self.root.after(10, self._restore_borderless)
+        except Exception:
+            pass
 
     # ---------------- 竖屏：单栏往下排
     def _build_portrait(self):
@@ -677,8 +832,7 @@ class App:
     # ---------------- 各张卡片
     def _card_head(self, x, y, W):
         head = self._panel(x, y, W, 46)
-        self._text(head, "连点器", 16, 8, size=14, bold=True, role="text")
-        self._text(head, "v1.3", 92, 12, size=9)
+        self._text(head, "控制面板", 16, 9, size=13, bold=True, role="text")
         self.status_lbl = self._text(head, "● 待机", 16, 10, size=10, right=True)
         return head
 
@@ -950,6 +1104,20 @@ class App:
                 w.configure(bg=T["accent"], fg=T["sub"], troughcolor=T["chip"],
                             activebackground=T["accent_d"], highlightthickness=0,
                             bd=0, sliderrelief="flat", sliderlength=self.px(18))
+            elif role == "titlebar":
+                w.configure(bg=T["bg"])
+            elif role == "titleline":
+                w.configure(bg=T["line"])
+            elif role == "titledot":
+                w.configure(bg=T["bg"])
+                w.delete("all")
+                w.create_oval(0, 0, self.px(9), self.px(9), fill=T["accent"], outline="")
+            elif role == "titletxt":
+                w.configure(bg=T["bg"], fg=T["fg"], font=self.fn(10, True))
+            elif role == "titlever":
+                w.configure(bg=T["bg"], fg=T["sub"], font=self.fn(8))
+            elif role in ("titlebtn", "titleclose"):
+                w.configure(bg=T["bg"], fg=T["sub"], font=self.fn(10))
             elif role == "seg":
                 pass
         except Exception:
@@ -1035,7 +1203,15 @@ class App:
         hwnd = _top_hwnd(self.root)
         if not hwnd:
             return
-        set_round_corner(hwnd, self.round_corner)
+        set_app_window(hwnd)
+        w, h = getattr(self, "_win_size", (0, 0))
+        if not w:
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+        radius = self.px(10) if self.round_corner else 0
+        # 无边框窗口在 Win10/11 上 DWM 圆角都不生效，统一用区域裁切
+        set_round_corner(hwnd, False)
+        set_round_region(hwnd, w, h, radius, self.round_corner)
         try:
             self.root.attributes("-alpha", max(0.6, min(1.0, self.alpha)))
         except Exception:
@@ -1496,6 +1672,7 @@ class App:
             self.root.attributes("-topmost", self.topmost)
             self.root.lift()
             self.root.focus_force()
+            self.root.after(30, self.apply_window_look)
         except Exception:
             pass
 
