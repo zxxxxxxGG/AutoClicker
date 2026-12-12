@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-连点器 AutoClicker v1.3
-- 横屏双栏界面 / 多套主题（可跟随系统）
+连点器 AutoClicker v2.1
+- 自绘 Windows 10 扁平标题栏（无系统边框）+ 圆角
+- 横屏双栏 / 竖屏单栏，多套主题（可跟随系统）
+- 随机抖动：频率 ±N%、坐标 ±N 像素
+- 延时启动、点满 N 次自动停、实时 CPS
+- 只在绑定窗口生效（切走自动暂停）
+- 多套方案预设，一键切换
 - 图片、视频壁纸（视频抽帧播放，低内存）
 - 左键/右键/中键/左右交替，单击/双击/三击
-- 运行 N 秒自动停止
 - 托盘后台、全局快捷键、防误点自身窗口
 单文件、零第三方运行环境，双击即用。
 """
@@ -13,6 +17,7 @@ import ctypes
 import io
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -50,6 +55,9 @@ except Exception:
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+u32.GetForegroundWindow.restype = wt.HWND
+u32.GetWindowThreadProcessId.argtypes = (wt.HWND, ctypes.POINTER(wt.DWORD))
+u32.GetWindowThreadProcessId.restype = wt.DWORD
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
 
@@ -325,7 +333,11 @@ DEFAULT_CFG = {"cps": 10.0, "target": "left", "click_type": 1, "mode": "toggle",
                "vk": 0x75, "mods": [], "pos_mode": "cursor", "x": 0, "y": 0,
                "topmost": True, "min_to_tray": True, "theme": "auto",
                "wall": "", "wall_kind": "", "run_limit": 0,
-               "alpha": 1.0, "btn_alpha": 0.72, "orient": "portrait", "round_corner": True}
+               "alpha": 1.0, "btn_alpha": 0.72, "orient": "portrait", "round_corner": True,
+               # v2.1 新增
+               "jitter": 0, "jitter_pos": 0, "delay": 0, "max_clicks": 0,
+               "bind_pid": 0, "bind_title": "",
+               "profiles": {}, "profile": "", "zoom": 1.0}
 
 LAST_SAVE_ERROR = ""
 CONFIG_PATH = os.path.join(APP_DIR, "autoclicker_config.json")
@@ -584,8 +596,29 @@ class App:
         self.orient = cfg.get("orient", "portrait")
         if self.orient not in ("portrait", "landscape"):
             self.orient = "portrait"
+        # v2.1
+        self.jitter = clamp(float(cfg.get("jitter", 0) or 0), 0.0, 60.0)
+        self.jitter_pos = clamp(int(cfg.get("jitter_pos", 0) or 0), 0, 20)
+        self.delay = clamp(float(cfg.get("delay", 0) or 0), 0.0, 60.0)
+        self.max_clicks = max(0, int(cfg.get("max_clicks", 0) or 0))
+        self.bind_pid = int(cfg.get("bind_pid", 0) or 0)
+        self.bind_title = str(cfg.get("bind_title", "") or "")
+        self.profiles = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
+        self.profile = str(cfg.get("profile", "") or "")
+        self._cps_marks = []
+        self._cps_now = 0.0
+        self._delay_until = 0.0
+        self.zoom = clamp(float(cfg.get("zoom", 1.0) or 1.0), 0.65, 1.8)
+        self._zoom_job = None
+        # 窗口手动尺寸（拖拽边缘 / 最大化后），None 表示按屏幕自适应
+        self._user_size = None
+        self._maximized = False
+        self._restore_size = None
+        self._oxd = 0.0          # 内容水平居中偏移（设计单位）
+        self._resize = None       # 正在拖动边缘时记录起点
+        self._win_w = 0
         self.design_w = LAND_W if self.orient == "landscape" else PORT_W
-        self.design_h = 700 if self.orient == "landscape" else 1160
+        self.design_h = 820 if self.orient == "landscape" else 1508
         self.cur_h = self.design_h
         self.wall_path = cfg.get("wall", "")
         self.wall_kind = cfg.get("wall_kind", "")
@@ -628,6 +661,11 @@ class App:
         self.root.attributes("-topmost", self.topmost)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Map>", self._on_map)
+        try:
+            self.root.bind_all("<Control-MouseWheel>", self.on_zoom)
+            self.root.bind_all("<MouseWheel>", self.on_wheel)
+        except Exception:
+            pass
         self.root.after(90, self.apply_window_look)
 
         threading.Thread(target=self.click_loop, daemon=True).start()
@@ -637,18 +675,36 @@ class App:
 
     # ------------------------------------------------------------ 尺寸
     def _compute_scale(self):
+        # 用户拖过边缘或最大化过：比例由窗口尺寸决定
+        if getattr(self, "_user_size", None):
+            uw, uh = self._user_size
+            if self._maximized:
+                # 铺满屏幕切了两栏，宽高都要放得下，一屏看完
+                base = min(uw / float(max(1, self.design_w)),
+                           uh / float(self.design_h + TITLE_H))
+            else:
+                # 手动拖宽就是想看得更大，放不下就往下滚
+                base = uw / float(max(1, self.design_w))
+            return clamp(base, 0.5, 2.2)
         try:
             base = float(self.root.tk.call("tk", "scaling")) / (96.0 / 72.0)
         except Exception:
             base = 1.0
         base = max(1.0, base)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        # 预估尺寸超出屏幕时整体等比缩小
-        for _ in range(10):
-            if (self.design_h * base <= sh * 0.92
-                    and self.design_w * base <= sw * 0.94):
-                break
-            base *= 0.94
+        # 用户手动缩放：Ctrl + 滚轮
+        base *= self.zoom
+        # 未放大时按屏幕自适应（预留自绘标题栏高度）；放大后超出部分用滚轮滚动查看
+        if self.zoom <= 1.001:
+            for _ in range(14):
+                if ((self.design_h + TITLE_H) * base <= sh * 0.96
+                        and self.design_w * base <= sw * 0.96):
+                    break
+                base *= 0.96
+        # 宽度始终不超出屏幕
+        max_w = sw * 0.94 / max(1, self.design_w)
+        if base > max_w:
+            base = max_w
         return base
 
     def px(self, n):
@@ -660,7 +716,8 @@ class App:
 
     # ------------------------------------------------------------ 构建
     def _build_all(self):
-        self.root.configure(bg=self.T["bg"])
+        T = self.T
+        self.root.configure(bg=T["bg"])
         self.root.title("连点器")
         # 去掉系统标题栏与老式外框，改由自己画的扁平标题栏
         try:
@@ -668,23 +725,70 @@ class App:
         except Exception:
             pass
         self._build_titlebar()
-        self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=self.T["bg"])
+        # 视口（固定不动）
+        self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=T["bg"])
         self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        self.bg_item = self.canvas.create_image(0, 0, anchor="nw")
+        th = self.px(TITLE_H)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        # 用户手动定过窗口尺寸（拖边缘/最大化），否则按屏幕自适应
+        if self._user_size:
+            win_w = int(max(self.px(340), min(self._user_size[0], sw)))
+            win_h = int(max(self.px(320), min(self._user_size[1], sh)))
+            self._oxd = max(0.0, (win_w / self.S - self.design_w) / 2.0)
+        else:
+            win_w, win_h = None, None
+            self._oxd = 0.0
+        # 内容层（可滚动）：所有卡片都放这里面
+        self.content = tk.Canvas(self.canvas, highlightthickness=0, bd=0, bg=T["bg"])
+        self.bg_item = self.content.create_image(0, 0, anchor="nw")
         if self.orient == "landscape":
             self._build_landscape()
         else:
             self._build_portrait()
         w, h = self.px(self.design_w), self.px(self.cur_h)
-        th = self.px(TITLE_H)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        total_h = h + th
-        x = max(0, (sw - w) // 2)
-        y = max(0, (sh - total_h) // 2 - self.px(10))
-        self.root.geometry("%dx%d+%d+%d" % (w, total_h, x, y))
-        self.canvas.place(x=0, y=th, relwidth=1, height=h)
-        self.root.resizable(False, False)
-        self._win_size = (w, total_h)
+        if win_w:
+            content_w, total_h, view_h = win_w, win_h, win_h - th
+            if self._maximized:
+                _aw, _ah, ax, ay = self._work_area()
+                x, y = ax, ay
+            else:
+                x, y = self.root.winfo_x(), self.root.winfo_y()
+        else:
+            # 窗口最多占到屏幕 94% 高，超出的内容靠滚轮滚动查看
+            content_w = w
+            view_h = max(self.px(200), min(h, int(sh * 0.94) - th))
+            total_h = view_h + th
+            x = max(0, (sw - content_w) // 2)
+            y = max(0, (sh - total_h) // 2 - self.px(6))
+        # 无边框窗口下 Tk 有时只应用尺寸、不应用坐标，稍后再用 Win32 定一次
+        self.root.geometry("%dx%d" % (content_w, total_h))
+        self.root.geometry("+%d+%d" % (x, y))
+        try:
+            self.root.after(20, lambda: self._force_pos(x, y))
+        except Exception:
+            pass
+        # relheight 必须显式归零，否则会和 height 叠加
+        self.canvas.place(x=0, y=th, relwidth=1, relheight=0, height=view_h)
+        self.canvas.configure(scrollregion=(0, 0, content_w, h),
+                              yscrollincrement=max(10, self.px(26)))
+        self._content_item = self.canvas.create_window(
+            0, 0, window=self.content, anchor="nw", width=content_w, height=h)
+        # 注意：不要调用 resizable(False, False)。
+        # 它会把 wm 的 min/max 尺寸钉在当时的窗口大小上，
+        # 之后最大化 / 拖边缘再改尺寸会被 Tk 悄悄挡回去（界面看着没放大）。
+        self._win_size = (content_w, total_h)
+        self._win_w = content_w
+        self._scrollable = h > view_h + 2
+        if self._scrollable:
+            try:
+                self.canvas.yview_moveto(0)
+            except Exception:
+                pass
+        self._bind_edge_resize()
+        try:
+            self.root.after(30, self.apply_window_look)
+        except Exception:
+            pass
 
     # ---------------- 自绘标题栏（Windows 10 扁平风）
     def _build_titlebar(self):
@@ -705,12 +809,13 @@ class App:
         self._reg(t, "titletxt")
         t.place(x=self.px(31), y=0, height=th)
 
-        v = tk.Label(tb, text="v2.0", bd=0, anchor="w")
+        v = tk.Label(tb, text="v2.1", bd=0, anchor="w")
         self._reg(v, "titlever")
         v.place(x=self.px(88), y=0, height=th)
 
-        # 右侧：最小化 / 关闭
+        # 右侧：最大化 / 最小化 / 关闭
         for txt, wid, right_pad, role, cmd in (
+                ("□", 44, 88, "titlebtn", self.toggle_maximize),
                 ("─", 44, 44, "titlebtn", self.win_minimize),
                 ("✕", 44, 0, "titleclose", self.on_close)):
             b = tk.Label(tb, text=txt, bd=0, anchor="center", cursor="hand2")
@@ -760,6 +865,187 @@ class App:
         self.root.geometry("+%d+%d" % (wx + ev.x_root - x0,
                                        wy + ev.y_root - y0))
 
+    # ---------------- 最大化 / 边缘拖拽改大小
+    _EDGE_CURSOR = {"n": "size_ns", "s": "size_ns", "w": "size_we", "e": "size_we",
+                    "nw": "size_nwse", "se": "size_nwse",
+                    "ne": "size_nesw", "sw": "size_nesw"}
+
+    def _force_pos(self, x, y):
+        """无边框窗口改尺寸后 Tk 常常不应用坐标，这里只补位置。
+
+        只改位置、不改尺寸（SWP_NOSIZE）：尺寸交给 Tk 自己设，
+        否则 Tk 内部尺寸停在旧值，界面会整块空白。
+        """
+        hwnd = _top_hwnd(self.root)
+        if not hwnd:
+            return
+        try:
+            u32.SetWindowPos(wt.HWND(hwnd), None, int(x), int(y), 0, 0,
+                             0x0001 | 0x0004 | 0x0010)   # NOSIZE|NOZORDER|NOACTIVATE
+        except Exception:
+            pass
+
+    def _work_area(self):
+        """任务栏以外的可用区域，返回 (宽, 高, 左, 上)。"""
+        try:
+            class _R(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+            r = _R()
+            if u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):
+                return (r.right - r.left, r.bottom - r.top, r.left, r.top)
+        except Exception:
+            pass
+        return (self.root.winfo_screenwidth(), self.root.winfo_screenheight(), 0, 0)
+
+    def toggle_maximize(self):
+        if self._maximized:
+            self._maximized = False
+            self._user_size = self._restore_size or None
+            self.orient = getattr(self, "_restore_orient", None) or "portrait"
+        else:
+            self._restore_size = (self.root.winfo_width(), self.root.winfo_height())
+            self._restore_orient = self.orient
+            self._restore_pos = (self.root.winfo_x(), self.root.winfo_y())
+            aw, ah, ax, ay = self._work_area()
+            self._maximized = True
+            self._user_size = (aw, ah)
+            # 铺满屏幕时切成两栏横屏，字号能放大又不至于要滚很久
+            self.orient = "landscape"
+        self.design_w = LAND_W if self.orient == "landscape" else PORT_W
+        self.design_h = 820 if self.orient == "landscape" else 1508
+        try:
+            if not self._maximized:
+                pos = getattr(self, "_restore_pos", None)
+                if pos:
+                    self.root.geometry("+%d+%d" % pos)
+                    self.root.update_idletasks()
+            self.S = self._compute_scale()
+            self.rebuild()
+            self.root.after(30, self.apply_window_look)
+        except Exception:
+            pass
+
+    def _bind_edge_resize(self):
+        if getattr(self, "_edge_bound", False):
+            return
+        self._edge_bound = True
+        for ev, fn in (("<Motion>", self._motion_edge),
+                       ("<Button-1>", self._resize_press),
+                       ("<B1-Motion>", self._resize_drag),
+                       ("<ButtonRelease-1>", self._resize_release),
+                       ("<Configure>", self._on_root_configure)):
+            try:
+                self.root.bind(ev, fn, add="+")
+            except Exception:
+                pass
+
+    def _edge_at(self, x, y):
+        """鼠标在窗口的哪条边/哪个角上。"""
+        w = self.root.winfo_width() or 1
+        h = self.root.winfo_height() or 1
+        e = max(4, self.px(7))
+        L, R = x <= e, x >= w - e
+        Tp, Bm = y <= e, y >= h - e
+        if Tp and L:
+            return "nw"
+        if Tp and R:
+            return "ne"
+        if Bm and L:
+            return "sw"
+        if Bm and R:
+            return "se"
+        if L:
+            return "w"
+        if R:
+            return "e"
+        if Tp:
+            return "n"
+        if Bm:
+            return "s"
+        return ""
+
+    def _motion_edge(self, ev):
+        if self._resize:
+            return
+        try:
+            d = self._edge_at(ev.x_root - self.root.winfo_rootx(),
+                              ev.y_root - self.root.winfo_rooty())
+            cur = self._EDGE_CURSOR.get(d, "")
+            if cur != getattr(self, "_cur_cursor", None):
+                self._cur_cursor = cur
+                self.root.configure(cursor=cur)
+                self.canvas.configure(cursor=cur)
+        except Exception:
+            pass
+
+    def _resize_press(self, ev):
+        try:
+            x = ev.x_root - self.root.winfo_rootx()
+            y = ev.y_root - self.root.winfo_rooty()
+            d = self._edge_at(x, y)
+        except Exception:
+            return
+        if not d:
+            return
+        self._resize = {"dir": d, "x0": ev.x_root, "y0": ev.y_root,
+                        "w": self.root.winfo_width(), "h": self.root.winfo_height(),
+                        "wx": self.root.winfo_x(), "wy": self.root.winfo_y()}
+        return "break"
+
+    def _resize_drag(self, ev):
+        r = self._resize
+        if not r:
+            return
+        dx, dy = ev.x_root - r["x0"], ev.y_root - r["y0"]
+        x, y, w, h = r["wx"], r["wy"], r["w"], r["h"]
+        d = r["dir"]
+        if "e" in d:
+            w = r["w"] + dx
+        if "s" in d:
+            h = r["h"] + dy
+        if "w" in d:
+            w = r["w"] - dx
+            x = r["wx"] + dx
+        if "n" in d:
+            h = r["h"] - dy
+            y = r["wy"] + dy
+        w = max(self.px(340), w)
+        h = max(self.px(320), h)
+        self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+
+    def _resize_release(self, ev):
+        r = self._resize
+        if not r:
+            return
+        self._resize = None
+        w = max(self.px(340), self.root.winfo_width())
+        h = max(self.px(320), self.root.winfo_height())
+        if abs(w - r["w"]) < 2 and abs(h - r["h"]) < 2:
+            return          # 只是点了一下边缘，没拖动
+        self._user_size = (w, h)
+        self._maximized = False
+        try:
+            self.S = self._compute_scale()
+            self.rebuild()
+            self.root.after(30, self.apply_window_look)
+        except Exception:
+            pass
+
+    def _on_root_configure(self, ev):
+        """拖动边缘时让视口高度跟着窗口长，松手后再重排内容。"""
+        if ev.widget is not self.root:
+            return
+        cv = getattr(self, "canvas", None)
+        if not cv:
+            return
+        try:
+            th = self.px(TITLE_H)
+            hh = max(self.px(80), self.root.winfo_height() - th)
+            cv.place_configure(height=hh)
+        except Exception:
+            pass
+
     def win_minimize(self):
         """最小化按钮：装了托盘就收进托盘，否则走系统最小化。"""
         try:
@@ -790,7 +1076,7 @@ class App:
 
     # ---------------- 竖屏：单栏往下排
     def _build_portrait(self):
-        lx, W = MARGIN, COL_W
+        lx, W = MARGIN + self._oxd, COL_W
         y = MARGIN
         self._card_head(lx, y, W)
         y += 46 + GAP
@@ -799,7 +1085,8 @@ class App:
             y += h + GAP
         self._main_button(lx, y, W)
         y += 76 + GAP
-        for fn, h in ((self._card_trigger, 142), (self._card_time, 72),
+        for fn, h in ((self._card_trigger, 142), (self._card_time, 136),
+                      (self._card_jitter, 158), (self._card_win, 112),
                       (self._card_hotkey, 92), (self._card_theme, 210),
                       (self._card_wall, 84), (self._card_other, 92)):
             fn(lx, y, W)
@@ -808,7 +1095,7 @@ class App:
 
     # ---------------- 横屏：两栏并排
     def _build_landscape(self):
-        lx, W = MARGIN, COL_W
+        lx, W = MARGIN + self._oxd, COL_W
         rx = lx + W + GAP
         self._card_head(lx, MARGIN, W * 2 + GAP)
         y = MARGIN + 46 + GAP
@@ -818,10 +1105,14 @@ class App:
         self._main_button(lx, y, W)
         y += 76 + GAP
         self._card_trigger(lx, y, W)
-        left_h = y + 142
+        y += 142 + GAP
+        self._card_jitter(lx, y, W)
+        y += 132 + GAP
+        self._card_win(lx, y, W)
+        left_h = y + 112
 
         y = MARGIN + 46 + GAP
-        for fn, h in ((self._card_time, 72), (self._card_hotkey, 92),
+        for fn, h in ((self._card_time, 136), (self._card_hotkey, 92),
                       (self._card_theme, 210), (self._card_wall, 84)):
             fn(rx, y, W)
             y += h + GAP
@@ -862,12 +1153,12 @@ class App:
         return c
 
     def _main_button(self, x, y, W):
-        self.main_btn = tk.Button(self.canvas, text="开始", command=self.toggle, relief="flat",
+        self.main_btn = tk.Button(self.content, text="开始", command=self.toggle, relief="flat",
                                   bd=0, highlightthickness=0, cursor="hand2",
                                   font=self.fn(14, True))
         self._reg(self.main_btn, "accent")
         self.main_btn.place(x=self.px(x), y=self.px(y), width=self.px(W), height=self.px(50))
-        self.count_lbl = tk.Label(self.canvas, text="已点击 0 次", font=self.fn(9), bd=0)
+        self.count_lbl = tk.Label(self.content, text="已点击 0 次", font=self.fn(9), bd=0)
         self._reg(self.count_lbl, "floating_sub")
         self.count_lbl.place(x=self.px(x), y=self.px(y + 56))
 
@@ -886,14 +1177,65 @@ class App:
         return c
 
     def _card_time(self, x, y, W):
-        c = self._panel(x, y, W, 72)
-        self._text(c, "运行时间", CARD_PAD, 6, size=9)
+        c = self._panel(x, y, W, 136)
+        self._text(c, "运行控制", CARD_PAD, 6, size=9)
+
         self.limit_var = tk.StringVar(value=str(self.run_limit))
-        self.limit_entry = self._entry(c, self.limit_var, CARD_PAD, 26, 64, 32)
+        self.limit_entry = self._entry(c, self.limit_var, CARD_PAD, 26, 64, 30)
         self.limit_entry.bind("<FocusOut>", lambda e: self.apply_run_limit())
         self.limit_entry.bind("<Return>", lambda e: self.apply_run_limit())
-        self._text(c, "秒后自动停（0 = 一直点）", CARD_PAD + 72, 34, size=8)
+        self._text(c, "秒后自动停（0 = 一直点）", CARD_PAD + 72, 33, size=8)
+
+        self.max_var = tk.StringVar(value=str(self.max_clicks))
+        self.max_entry = self._entry(c, self.max_var, CARD_PAD, 60, 64, 30)
+        self.max_entry.bind("<FocusOut>", lambda e: self.apply_max_clicks())
+        self.max_entry.bind("<Return>", lambda e: self.apply_max_clicks())
+        self._text(c, "次后自动停（0 = 不限次数）", CARD_PAD + 72, 67, size=8)
+
+        self.delay_var = tk.StringVar(value=fmt_num(self.delay))
+        self.delay_entry = self._entry(c, self.delay_var, CARD_PAD, 94, 64, 30)
+        self.delay_entry.bind("<FocusOut>", lambda e: self.apply_delay())
+        self.delay_entry.bind("<Return>", lambda e: self.apply_delay())
+        self._text(c, "秒后开始点（给你切窗口的时间）", CARD_PAD + 72, 101, size=8)
         return c
+
+    def _card_jitter(self, x, y, W):
+        inner = W - CARD_PAD * 2
+        c = self._panel(x, y, W, 158)
+        self._text(c, "随机抖动", CARD_PAD, 6, size=9)
+        self._text(c, "让点击节奏和落点不那么机械", CARD_PAD, 26, size=8)
+        self._text(c, "频率抖动", CARD_PAD, 52, size=8)
+        self.jit_lbl = self._text(c, "", CARD_PAD, 52, size=8, right=True)
+        self.jit_scale = _Slider(c, 0, 50, int(round(self.jitter)),
+                                 self.on_jitter, self.px(inner), self.px(26))
+        self._reg(self.jit_scale, "slider")
+        self.jit_scale.place(x=self.px(CARD_PAD), y=self.px(75),
+                             width=self.px(inner), height=self.px(26))
+        self._text(c, "坐标偏移", CARD_PAD, 104, size=8)
+        self.jp_lbl = self._text(c, "", CARD_PAD, 104, size=8, right=True)
+        self.jp_scale = _Slider(c, 0, 10, int(round(self.jitter_pos)),
+                                self.on_jitter_pos, self.px(inner), self.px(26))
+        self._reg(self.jp_scale, "slider")
+        self.jp_scale.place(x=self.px(CARD_PAD), y=self.px(128),
+                            width=self.px(inner), height=self.px(26))
+        self.update_jitter_labels()
+        return c
+
+    def _card_win(self, x, y, W):
+        c = self._panel(x, y, W, 112)
+        self._text(c, "窗口与方案", CARD_PAD, 6, size=9)
+        self.bind_btn = self._btn(c, "绑定窗口", self.bind_window,
+                                  CARD_PAD, 28, 88, 28, role="chip")
+        self.bind_lbl = self._text(c, "", CARD_PAD + 96, 34, size=8)
+        self._text(c, "切换方案", CARD_PAD, 66, size=8)
+        self.prof_btn = self._btn(c, "无", self.show_profile_menu,
+                                  CARD_PAD + 60, 62, W - CARD_PAD * 2 - 60 - 130, 28)
+        self._btn(c, "保存方案", self.save_profile, W - CARD_PAD - 122, 62, 58, 28)
+        self._btn(c, "删除", self.del_profile, W - CARD_PAD - 60, 62, 60, 28)
+        self.update_bind_label()
+        self.update_profile_label()
+        return c
+
 
     def _card_hotkey(self, x, y, W):
         inner = W - CARD_PAD * 2
@@ -971,7 +1313,7 @@ class App:
 
     def toggle_orient(self):
         self.orient = "landscape" if self.orient == "portrait" else "portrait"
-        self.design_h = 700 if self.orient == "landscape" else 1160
+        self.design_h = 820 if self.orient == "landscape" else 1508
         self.design_w = LAND_W if self.orient == "landscape" else PORT_W
         self.S = self._compute_scale()
         self.save()
@@ -998,7 +1340,7 @@ class App:
 
     # --------- 容器小工具（全部固定像素定位，避免任何字体下互相挤）
     def _panel(self, x, y, w, h):
-        f = tk.Frame(self.canvas, bg=self.T["card"], highlightthickness=1,
+        f = tk.Frame(self.content, bg=self.T["card"], highlightthickness=1,
                      highlightbackground=self.T["line"], bd=0)
         self._reg(f, "card")
         f.place(x=self.px(x), y=self.px(y), width=self.px(w), height=self.px(h))
@@ -1132,6 +1474,7 @@ class App:
         self.T = THEMES[self.current_theme_key()]
         try:
             self.canvas.configure(bg=self.T["bg"])
+            self.content.configure(bg=self.T["bg"])
             self.root.configure(bg=self.T["bg"])
         except Exception:
             pass
@@ -1204,16 +1547,36 @@ class App:
         if not hwnd:
             return
         set_app_window(hwnd)
-        w, h = getattr(self, "_win_size", (0, 0))
+        # 区域必须按窗口真实尺寸设，否则窗口放大后内容会被旧区域裁掉
+        w = h = 0
+        try:
+            r = wt.RECT()
+            if u32.GetWindowRect(hwnd, ctypes.byref(r)):
+                w, h = r.right - r.left, r.bottom - r.top
+        except Exception:
+            pass
+        if w <= 0 or h <= 0:
+            w, h = getattr(self, "_win_size", (0, 0))
         if not w:
             w = self.root.winfo_width()
             h = self.root.winfo_height()
         radius = self.px(10) if self.round_corner else 0
         # 无边框窗口在 Win10/11 上 DWM 圆角都不生效，统一用区域裁切
         set_round_corner(hwnd, False)
-        set_round_region(hwnd, w, h, radius, self.round_corner)
+        # 最大化时不要区域裁切：大窗口圆角看不出来，反而容易让内容显示不全
+        on = bool(self.round_corner) and not self._maximized
+        set_round_region(hwnd, w, h, radius, on)
+        a = max(0.6, min(1.0, self.alpha))
         try:
-            self.root.attributes("-alpha", max(0.6, min(1.0, self.alpha)))
+            if a >= 0.999:
+                # 全不透明时不要留 WS_EX_LAYERED：
+                # 分层窗口改尺寸后容易整体变透明 / 内容不重绘
+                ex = u32.GetWindowLongW(wt.HWND(hwnd), -20) & 0xFFFFFFFF
+                if ex & 0x00080000:
+                    u32.SetWindowLongW(wt.HWND(hwnd), -20,
+                                       ctypes.c_long(ex & ~0x00080000))
+            else:
+                self.root.attributes("-alpha", a)
         except Exception:
             pass
 
@@ -1302,6 +1665,258 @@ class App:
         self.limit_var.set(str(self.run_limit))
         self.save()
 
+    def apply_max_clicks(self):
+        try:
+            v = int(float(self.max_var.get()))
+        except Exception:
+            v = 0
+        self.max_clicks = max(0, min(99999999, v))
+        self.max_var.set(str(self.max_clicks))
+        self.save()
+
+    def apply_delay(self):
+        try:
+            v = float(self.delay_var.get())
+        except Exception:
+            v = 0
+        self.delay = clamp(round(v, 1), 0.0, 60.0)
+        self.delay_var.set(fmt_num(self.delay))
+        self.save()
+
+    # ------------------------------------------------------------ 随机抖动
+    def on_jitter(self, v):
+        self.jitter = clamp(float(v), 0.0, 50.0)
+        self.update_jitter_labels()
+
+    def on_jitter_pos(self, v):
+        self.jitter_pos = clamp(int(round(float(v))), 0, 10)
+        self.update_jitter_labels()
+        self.save()
+
+    def update_jitter_labels(self):
+        try:
+            if self.jitter <= 0:
+                self.jit_lbl.configure(text="关闭")
+            else:
+                self.jit_lbl.configure(text="± %d%%" % int(round(self.jitter)))
+            if self.jitter_pos <= 0:
+                self.jp_lbl.configure(text="关闭")
+            else:
+                self.jp_lbl.configure(text="± %d 像素" % self.jitter_pos)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 窗口绑定
+    def _foreground_ok(self):
+        if not self.bind_pid:
+            return True
+        try:
+            hwnd = u32.GetForegroundWindow()
+            if not hwnd:
+                return False
+            pid = wt.DWORD(0)
+            u32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+            return int(pid.value) == int(self.bind_pid)
+        except Exception:
+            return True
+
+    def _window_title(self, hwnd):
+        try:
+            n = u32.GetWindowTextLengthW(wt.HWND(hwnd))
+            b = ctypes.create_unicode_buffer(n + 1)
+            u32.GetWindowTextW(wt.HWND(hwnd), b, n + 1)
+            return b.value.strip()
+        except Exception:
+            return ""
+
+    def bind_window(self):
+        if self.bind_pid:
+            self.bind_pid = 0
+            self.bind_title = ""
+            self.update_bind_label()
+            self.save()
+            self.toast("已解除窗口绑定", "任何窗口下都会连点", self.T["warn"], 2000)
+            return
+        self.toast("3 秒后绑定当前窗口", "现在切到你想连点的那个程序",
+                   self.T["accent"], 3000)
+
+        def worker():
+            time.sleep(3.0)
+            try:
+                hwnd = u32.GetForegroundWindow()
+                if not hwnd:
+                    return
+                pid = wt.DWORD(0)
+                u32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+                if int(pid.value) == 0:
+                    return
+                title = self._window_title(hwnd) or ("PID %d" % pid.value)
+                self.bind_pid = int(pid.value)
+                self.bind_title = title
+                self.post(lambda: (self.update_bind_label(), self.save(),
+                                   self.toast("已绑定窗口", title, self.T["ok"], 2400)))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_bind_label(self):
+        try:
+            if self.bind_pid:
+                t = self.bind_title or ("PID %d" % self.bind_pid)
+                if len(t) > 20:
+                    t = t[:20] + "…"
+                self.bind_btn.configure(text="解除绑定")
+                self.bind_lbl.configure(text="只在「%s」里点击" % t)
+            else:
+                self.bind_btn.configure(text="绑定窗口")
+                self.bind_lbl.configure(text="未绑定，任何窗口都会点")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 方案预设
+    def _profile_snapshot(self):
+        return {"cps": self.cps, "target": self.target,
+                "click_type": self.click_type, "mode": self.mode,
+                "pos_mode": self.pos_mode, "x": self.pos[0], "y": self.pos[1],
+                "run_limit": self.run_limit, "max_clicks": self.max_clicks,
+                "delay": self.delay, "jitter": self.jitter,
+                "jitter_pos": self.jitter_pos}
+
+    def save_profile(self):
+        name = self.profile
+        if not name:
+            self.save_profile_new()
+            return
+        self.profiles[name] = self._profile_snapshot()
+        self.save()
+        self.update_profile_label()
+        self.toast("方案已更新", "「%s」" % name, self.T["ok"], 1800)
+
+    def save_profile_new(self):
+        try:
+            from tkinter import simpledialog
+            name = simpledialog.askstring("保存方案", "给这套设置起个名字：",
+                                          parent=self.root)
+        except Exception:
+            name = ""
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        self.profiles[name] = self._profile_snapshot()
+        self.profile = name
+        self.save()
+        self.update_profile_label()
+        self.toast("方案已保存", "「%s」" % name, self.T["ok"], 1800)
+
+    def del_profile(self):
+        if not self.profile or self.profile not in self.profiles:
+            self.toast("还没有选中方案", "先在下拉里选一个", self.T["warn"], 2000)
+            return
+        name = self.profile
+        self.profiles.pop(name, None)
+        self.profile = ""
+        self.save()
+        self.update_profile_label()
+        self.toast("已删除方案", name, self.T["warn"], 1800)
+
+    def apply_profile(self, name):
+        data = self.profiles.get(name)
+        if not isinstance(data, dict):
+            return
+        if self.running:
+            self.stop()
+        self.profile = name
+        try:
+            self.cps = clamp(float(data.get("cps", self.cps)), self.MIN_CPS, self.MAX_CPS)
+            self.target = data.get("target", self.target)
+            self.click_type = int(data.get("click_type", self.click_type))
+            self.mode = data.get("mode", self.mode)
+            self.pos_mode = data.get("pos_mode", self.pos_mode)
+            self.pos = (int(data.get("x", self.pos[0])), int(data.get("y", self.pos[1])))
+            self.run_limit = max(0, int(data.get("run_limit", 0)))
+            self.max_clicks = max(0, int(data.get("max_clicks", 0)))
+            self.delay = clamp(float(data.get("delay", 0)), 0.0, 60.0)
+            self.jitter = clamp(float(data.get("jitter", 0)), 0.0, 50.0)
+            self.jitter_pos = clamp(int(data.get("jitter_pos", 0)), 0, 10)
+        except Exception:
+            pass
+        self.cps_var.set(fmt_num(self.cps))
+        self.limit_var.set(str(self.run_limit))
+        self.max_var.set(str(self.max_clicks))
+        self.delay_var.set(fmt_num(self.delay))
+        try:
+            self.jit_scale.set(int(round(self.jitter)))
+            self.jp_scale.set(int(round(self.jitter_pos)))
+        except Exception:
+            pass
+        self.update_jitter_labels()
+        self.update_pos_label()
+        self.refresh_segments()
+        self.update_profile_label()
+        self.save()
+
+    def show_profile_menu(self):
+        try:
+            m = tk.Menu(self.root, tearoff=0)
+            if self.profiles:
+                for name in sorted(self.profiles):
+                    m.add_command(label=name,
+                                  command=lambda n=name: self.apply_profile(n))
+            else:
+                m.add_command(label="（还没有保存的方案）", state="disabled")
+            m.add_separator()
+            m.add_command(label="新建 / 另存为…", command=self.save_profile_new)
+            x = self.prof_btn.winfo_rootx()
+            y = self.prof_btn.winfo_rooty() + self.prof_btn.winfo_height()
+            m.tk_popup(x, y)
+        except Exception:
+            pass
+
+    def update_profile_label(self):
+        try:
+            self.prof_btn.configure(text=self.profile or "无")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 界面缩放
+    def on_zoom(self, ev):
+        if self._user_size:
+            self.toast("窗口大小已手动定过", "先点还原或拖动边缘调整，滚轮比例不再生效",
+                       self.T["sub"], 1600)
+            return "break"
+        step = 0.05 if ev.delta > 0 else -0.05
+        self.zoom = clamp(round(self.zoom + step, 2), 0.65, 1.8)
+        if self._zoom_job:
+            try:
+                self.root.after_cancel(self._zoom_job)
+            except Exception:
+                pass
+        self._zoom_job = self.root.after(140, self._apply_zoom)
+        return "break"
+
+    def _apply_zoom(self):
+        self._zoom_job = None
+        try:
+            self.S = self._compute_scale()
+            self.rebuild()
+            self.save()
+            self.toast("界面缩放 %d%%" % int(round(self.zoom * 100)),
+                       "按住 Ctrl 滚动滚轮继续调整", self.T["accent"], 1400)
+        except Exception:
+            pass
+
+    def on_wheel(self, ev):
+        """内容超出窗口时，普通滚轮上下滚动。"""
+        if not getattr(self, "_scrollable", False):
+            return
+        try:
+            self.canvas.yview_scroll(-1 if ev.delta > 0 else 1, "units")
+        except Exception:
+            pass
+
     def reset_settings(self):
         if self.running:
             self.stop()
@@ -1316,6 +1931,18 @@ class App:
         self.mods = []
         self.run_limit = 0
         self.limit_var.set("0")
+        self.max_clicks = 0
+        self.max_var.set("0")
+        self.delay = 0
+        self.delay_var.set("0")
+        self.jitter = 0
+        self.jitter_pos = 0
+        try:
+            self.jit_scale.set(0)
+            self.jp_scale.set(0)
+        except Exception:
+            pass
+        self.update_jitter_labels()
         self.theme_mode = "auto"
         self.var_sync()
         self.apply_theme()
@@ -1440,7 +2067,7 @@ class App:
         self._wall_cache.clear()
         self.wall_photo = None
         try:
-            self.canvas.itemconfig(self.bg_item, image="")
+            self.content.itemconfig(self.bg_item, image="")
         except Exception:
             pass
         self._update_wall_label()
@@ -1479,7 +2106,7 @@ class App:
         img = cover_image(img, self.root.winfo_width() or self.px(DESIGN_W),
                           self.root.winfo_height() or self.px(760))
         self.wall_photo = ImageTk.PhotoImage(img)
-        self.canvas.itemconfig(self.bg_item, image=self.wall_photo)
+        self.content.itemconfig(self.bg_item, image=self.wall_photo)
         self.wall_frames = []
 
     def _frame_dir(self, path):
@@ -1553,7 +2180,7 @@ class App:
                 if len(self._wall_cache) > 4:          # 只留几帧，省内存
                     self._wall_cache.clear()
                 self._wall_cache[f] = ph
-            self.canvas.itemconfig(self.bg_item, image=ph)
+            self.content.itemconfig(self.bg_item, image=ph)
             self.wall_photo = ph
             self.wall_idx = idx + 1
         except Exception:
@@ -1565,7 +2192,7 @@ class App:
             return
         if self.wall_kind == "image" and self.wall_photo is not None:
             try:
-                self.canvas.itemconfig(self.bg_item, image=self.wall_photo)
+                self.content.itemconfig(self.bg_item, image=self.wall_photo)
             except Exception:
                 pass
 
@@ -1742,27 +2369,47 @@ class App:
         if self.running != self._last_running:
             self._last_running = self.running
             if self.running:
-                extra = ("%s 次/秒" % fmt_num(self.cps))
+                extra = "%s 次/秒" % fmt_num(self.cps)
+                if self.delay > 0:
+                    extra = "%s 秒后开始 · %s" % (fmt_num(self.delay), extra)
                 if self.run_limit:
                     extra += " · %d 秒后自动停" % self.run_limit
+                if self.max_clicks:
+                    extra += " · 点满 %d 次停" % self.max_clicks
+                if self.bind_pid:
+                    extra += " · 仅限绑定窗口"
                 self.toast("连点已开始", "%s · 按 %s 停止" % (extra, name), self.T["ok"])
             else:
                 self.toast("连点已停止", "本次共点击 %d 次" % self.count, self.T["warn"], 1800)
             self.update_primary_button()
 
+        now = time.perf_counter()
         if self.running:
-            if self.blocked_now():
+            if now < self._started_at:
+                self.status_lbl.configure(
+                    text="● %.1f 秒后开始" % (self._started_at - now), fg=self.T["warn"])
+            elif self.bind_pid and not self._foreground_ok():
+                self.status_lbl.configure(text="● 不在绑定窗口，已暂停", fg=self.T["warn"])
+            elif self.blocked_now():
                 self.status_lbl.configure(text="● 鼠标在窗口上，暂不点击", fg=self.T["warn"])
             else:
                 left = ""
                 if self.run_limit:
-                    left = " · 剩 %ds" % max(0, int(self.run_limit - (time.perf_counter()
-                                                                     - self._started_at)))
+                    left = " · 剩 %ds" % max(0, int(self.run_limit - (now - self._started_at)))
+                if self.max_clicks:
+                    left += " · 剩 %d 次" % max(0, self.max_clicks - self.count)
                 self.status_lbl.configure(text="● 连点中" + left, fg=self.T["ok"])
         else:
             self.status_lbl.configure(text="● 待机", fg=self.T["sub"])
 
-        self.count_lbl.configure(text="已点击 %d 次" % self.count)
+        # 实时 CPS：最近 1 秒内的点击次数
+        if self._cps_marks:
+            self._cps_marks = [t for t in self._cps_marks if now - t <= 1.0]
+        self._cps_now = float(len(self._cps_marks))
+        txt = "已点击 %d 次" % self.count
+        if self.running:
+            txt += "　·　%.1f 次/秒" % self._cps_now
+        self.count_lbl.configure(text=txt)
 
         # 处理拖进来的文件（窗口过程只排队，这里才动界面）
         if self.drop is not None and self.drop.queue:
@@ -1786,8 +2433,10 @@ class App:
             return
         self.running = True
         self.count = 0
-        self._started_at = time.perf_counter()
-        self.warmup_deadline = self._started_at + warmup
+        self._cps_marks = []
+        pre = self.delay if self.delay > 0 else 0.0
+        self._started_at = time.perf_counter() + pre
+        self.warmup_deadline = time.perf_counter() + warmup + pre
         self.run_evt.set()
 
     def stop(self):
@@ -1804,7 +2453,14 @@ class App:
                           "theme": self.theme_mode, "wall": self.wall_path,
                           "wall_kind": self.wall_kind, "run_limit": self.run_limit,
                           "alpha": self.alpha, "round_corner": self.round_corner,
-                          "btn_alpha": self.btn_alpha, "orient": self.orient})
+                          "btn_alpha": self.btn_alpha,
+                          "orient": (getattr(self, "_restore_orient", None) or "portrait")
+                                    if self._maximized else self.orient,
+                          "jitter": self.jitter, "jitter_pos": self.jitter_pos,
+                          "delay": self.delay, "max_clicks": self.max_clicks,
+                          "bind_pid": self.bind_pid, "bind_title": self.bind_title,
+                          "profiles": self.profiles, "profile": self.profile,
+                          "zoom": self.zoom})
         if not ok:
             self.post(lambda: self.toast("设置没能保存", "换一个可写的文件夹放程序",
                                          self.T["danger"], 3000))
@@ -1832,6 +2488,15 @@ class App:
                                                  self.T["warn"], 2200))
                     self.stop()
                     break
+                if self.max_clicks and self.count >= self.max_clicks:
+                    self.post(lambda: self.toast("已点满 %d 次" % self.max_clicks,
+                                                 "自动停止连点", self.T["warn"], 2200))
+                    self.stop()
+                    break
+                # 绑定了窗口时，只在目标程序在前台才点
+                if self.bind_pid and not self._foreground_ok():
+                    time.sleep(0.08)
+                    continue
                 try:
                     if self.pos_mode == "fixed":
                         skip = self.point_blocked(self.pos[0], self.pos[1])
@@ -1842,9 +2507,17 @@ class App:
                     if not skip:
                         self._emit_clicks()
                         self.count += 1
+                        now = time.perf_counter()
+                        self._cps_marks.append(now)
+                        if len(self._cps_marks) > 240:
+                            del self._cps_marks[:120]
                 except Exception:
                     pass
-                target_t = t0 + 1.0 / max(self.cps, 0.1)
+                interval = 1.0 / max(self.cps, 0.1)
+                if self.jitter > 0:
+                    k = self.jitter / 100.0
+                    interval *= random.uniform(1.0 - k, 1.0 + k)
+                target_t = t0 + interval
                 remain = target_t - time.perf_counter()
                 if remain > 0.004:
                     time.sleep(remain - 0.002)
@@ -1853,7 +2526,13 @@ class App:
                         break
 
     def _emit_clicks(self):
-        pos = self.pos if self.pos_mode == "fixed" else None
+        pos = None
+        if self.pos_mode == "fixed":
+            px_, py_ = self.pos
+            if self.jitter_pos > 0:
+                px_ += random.randint(-self.jitter_pos, self.jitter_pos)
+                py_ += random.randint(-self.jitter_pos, self.jitter_pos)
+            pos = (px_, py_)
         if self.target == "alt":
             btn = "left" if self._alt_state else "right"
             self._alt_state = not self._alt_state
@@ -1909,6 +2588,15 @@ def main():
         app.drop = DropFiles(root, app.on_drop)
     except Exception:
         app.drop = None
+    if os.environ.get("AC_TEST_MAX"):        # 仅供自动化测试
+        root.after(1600, app.toggle_maximize)
+    if os.environ.get("AC_TEST_RESIZE"):     # 仅供自动化测试
+        def _t():
+            app._user_size = (app.root.winfo_width() + 260,
+                              app.root.winfo_height() - 120)
+            app.S = app._compute_scale()
+            app.rebuild()
+        root.after(1600, _t)
     root.mainloop()
 
 
