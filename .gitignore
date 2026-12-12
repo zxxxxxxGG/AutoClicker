@@ -1,0 +1,13 @@
+# 运行产生的配置与缓存
+autoclicker_config.json
+__pycache__/
+*.pyc
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# 系统文件
+Thumbs.db
+desktop.ini

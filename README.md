@@ -20,10 +20,11 @@
 
 ## 用法
 
-1. 双击 `连点器.exe`
-2. 设好频率、按键、触发方式
-3. 按 `F6`（或你自定义的快捷键）开始/停止；也可以直接点「开始」
-4. 鼠标停在自己的窗口上时不会点击，方便随时切回界面
+1. 到 [Releases](../../releases) 页面下载 `连点器.exe`（单文件，免安装）
+2. 双击运行
+3. 设好频率、按键、触发方式
+4. 按 `F6`（或你自定义的快捷键）开始/停止；也可以直接点「开始」
+5. 鼠标停在自己的窗口上时不会点击，方便随时切回界面
 
 > 配置文件保存在 exe 同目录的 `autoclicker_config.json`；如果那个目录不可写，会退到 `%APPDATA%\AutoClicker\`。
 
@@ -58,3 +59,4 @@ pyinstaller --noconfirm --clean --onefile --windowed --name "连点器" ^
 ## 许可
 
 MIT License，见 [LICENSE](LICENSE)。
+
