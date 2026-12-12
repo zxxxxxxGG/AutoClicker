@@ -1,8 +1,30 @@
 # 连点器（AutoClicker）
 
-一个给 Windows 用的轻量连点器：单文件 exe，双击就能用，不用装 Python。界面默认竖屏，可以一键切成横屏。
+Windows 上的轻量连点器：单文件 exe，双击就能用，不用装 Python。界面是自绘的 Windows 10 扁平风格，默认竖屏，可以一键切成横屏。
 
 ![界面预览](docs/screenshot.png)
+
+## 更新日志
+
+### v2.0 — 解决 Windows 7 框架问题
+
+以前这个程序的窗口用的是系统默认标题栏和边框。由于没在程序里声明"支持 Windows 10"，Windows 会按兼容模式给它套上老式的厚边框，看起来像 Windows 7 的窗口，和里面的扁平界面完全不搭。
+
+这一版把系统标题栏和外框整个去掉了，改成程序自己画的扁平标题栏：
+
+- 左上角是应用色块 + 名称 + 版本号，右上角是最小化 / 关闭按钮，鼠标移上去会变色
+- 标题栏和窗口四角都是圆角，配色跟随主题，深色主题就是深色标题栏
+- 拖动标题栏任意位置都能移动窗口，不再依赖系统边框
+- 加了 Windows 10/11 的兼容性声明（manifest）和 DPI 声明，高分屏下不再发虚
+- 竖屏、横屏两套布局共用同一个标题栏
+
+现在在任何 Windows 版本上，窗口外观都是统一的，不会再被系统换成老样式。
+
+### v1.3
+
+- 竖屏单栏界面，可选横屏双栏
+- 按键透明度、窗口透明度可调
+- 6 套主题（可跟随系统深浅色）
 
 ## 功能
 
@@ -17,6 +39,16 @@
 - **背景壁纸**：图片或视频都能当背景，支持直接拖进窗口
 - **窗口置顶 / 关窗后台运行**：关掉窗口后进程留在托盘里，快捷键照样生效
 - **横竖屏切换**：默认竖屏，点「其他 → 切换为横屏」即可换成两栏横屏，选择会被记住
+
+## 界面截图
+
+浅色主题：
+
+![浅色主题](docs/screenshot-light.png)
+
+横屏模式：
+
+![横屏界面](docs/screenshot-landscape.png)
 
 ## 用法
 
@@ -44,11 +76,14 @@ pythonw AutoClicker.pyw
 ```bat
 pip install pyinstaller
 pyinstaller --noconfirm --clean --onefile --windowed --name "连点器" ^
+  --manifest ac.manifest ^
   --hidden-import pystray._win32 --collect-submodules pystray ^
   --exclude-module numpy --exclude-module scipy --exclude-module pandas ^
   --exclude-module matplotlib --exclude-module IPython ^
   AutoClicker.pyw
 ```
+
+注意 `--manifest ac.manifest`：这个清单里声明了 Windows 10/11 兼容性和 DPI 感知，少了它系统会给窗口套上老式边框。
 
 ## 说明
 
@@ -59,5 +94,3 @@ pyinstaller --noconfirm --clean --onefile --windowed --name "连点器" ^
 ## 许可
 
 MIT License，见 [LICENSE](LICENSE)。
-
-
