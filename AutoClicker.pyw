@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-连点器 AutoClicker v2.1
+连点器 AutoClicker v3.0
 - 自绘 Windows 10 扁平标题栏（无系统边框）+ 圆角
 - 横屏双栏 / 竖屏单栏，多套主题（可跟随系统）
 - 随机抖动：频率 ±N%、坐标 ±N 像素
@@ -568,7 +568,7 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".jfif"}
 
 # ---------------------------------------------------------------- 主程序
 class App:
-    MIN_CPS, MAX_CPS = 0.1, 50.0
+    MIN_CPS, MAX_CPS = 0.1, 500.0
 
     def __init__(self, root):
         self.root = root
@@ -809,7 +809,7 @@ class App:
         self._reg(t, "titletxt")
         t.place(x=self.px(31), y=0, height=th)
 
-        v = tk.Label(tb, text="v2.1", bd=0, anchor="w")
+        v = tk.Label(tb, text="v3.0", bd=0, anchor="w")
         self._reg(v, "titlever")
         v.place(x=self.px(88), y=0, height=th)
 
@@ -1619,7 +1619,7 @@ class App:
             v = float(self.cps_var.get())
         except Exception:
             v = self.cps
-        step = 1 if v < 10 else (5 if v < 30 else 10)
+        step = 1 if v < 10 else (5 if v < 50 else (10 if v < 200 else 50))
         self.cps_var.set(fmt_num(clamp(round(v + sign * step, 2), self.MIN_CPS, self.MAX_CPS)))
 
     def pick_target(self, key):
@@ -2481,6 +2481,7 @@ class App:
             delay = self.warmup_deadline - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
+            next_at = time.perf_counter()
             while self.alive and self.run_evt.is_set():
                 t0 = time.perf_counter()
                 if self.run_limit and (t0 - self._started_at) >= self.run_limit:
@@ -2496,6 +2497,7 @@ class App:
                 # 绑定了窗口时，只在目标程序在前台才点
                 if self.bind_pid and not self._foreground_ok():
                     time.sleep(0.08)
+                    next_at = time.perf_counter()      # 暂停后重新对齐节拍
                     continue
                 try:
                     if self.pos_mode == "fixed":
@@ -2509,19 +2511,24 @@ class App:
                         self.count += 1
                         now = time.perf_counter()
                         self._cps_marks.append(now)
-                        if len(self._cps_marks) > 240:
-                            del self._cps_marks[:120]
+                        if len(self._cps_marks) > 1200:
+                            del self._cps_marks[:600]
                 except Exception:
                     pass
                 interval = 1.0 / max(self.cps, 0.1)
                 if self.jitter > 0:
                     k = self.jitter / 100.0
                     interval *= random.uniform(1.0 - k, 1.0 + k)
-                target_t = t0 + interval
-                remain = target_t - time.perf_counter()
-                if remain > 0.004:
-                    time.sleep(remain - 0.002)
-                while time.perf_counter() < target_t:
+                # 绝对时间表：第 n 次点击的目标时刻 = 起点 + n*间隔，
+                # 误差不会一轮轮累积；只睡到目标前 1.5 毫秒，剩下的忙等补上。
+                next_at += interval
+                now2 = time.perf_counter()
+                if next_at < now2 - 0.05:            # 落后太多（被系统抢占），重新对齐
+                    next_at = now2
+                gap = next_at - now2
+                if gap > 0.0025:
+                    time.sleep(gap - 0.0015)
+                while time.perf_counter() < next_at:
                     if not self.run_evt.is_set():
                         break
 
@@ -2573,6 +2580,10 @@ class App:
 
 
 def main():
+    try:                        # 把系统定时器精度提到 1 毫秒，高频连点才不会越睡越长
+        ctypes.WinDLL("winmm").timeBeginPeriod(1)
+    except Exception:
+        pass
     if not acquire_single_instance():
         focus_running_instance()
         return
@@ -2588,15 +2599,6 @@ def main():
         app.drop = DropFiles(root, app.on_drop)
     except Exception:
         app.drop = None
-    if os.environ.get("AC_TEST_MAX"):        # 仅供自动化测试
-        root.after(1600, app.toggle_maximize)
-    if os.environ.get("AC_TEST_RESIZE"):     # 仅供自动化测试
-        def _t():
-            app._user_size = (app.root.winfo_width() + 260,
-                              app.root.winfo_height() - 120)
-            app.S = app._compute_scale()
-            app.rebuild()
-        root.after(1600, _t)
     root.mainloop()
 
 
