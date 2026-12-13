@@ -813,6 +813,10 @@ class App:
         self._reg(v, "titlever")
         v.place(x=self.px(88), y=0, height=th)
 
+        au = tk.Label(tb, text="作者 zxxxxxx　·　AI 豆包", bd=0, anchor="w")
+        self._reg(au, "titlesub")
+        au.place(x=self.px(124), y=0, height=th)
+
         # 右侧：最大化 / 最小化 / 关闭
         for txt, wid, right_pad, role, cmd in (
                 ("□", 44, 88, "titlebtn", self.toggle_maximize),
@@ -837,7 +841,7 @@ class App:
         self._titleline = line
 
         # 拖动
-        for w in (tb, t, v):
+        for w in (tb, t, v, au):
             w.bind("<Button-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
 
@@ -1458,6 +1462,8 @@ class App:
                 w.configure(bg=T["bg"], fg=T["fg"], font=self.fn(10, True))
             elif role == "titlever":
                 w.configure(bg=T["bg"], fg=T["sub"], font=self.fn(8))
+            elif role == "titlesub":
+                w.configure(bg=T["bg"], fg=T["sub"], font=self.fn(7))
             elif role in ("titlebtn", "titleclose"):
                 w.configure(bg=T["bg"], fg=T["sub"], font=self.fn(10))
             elif role == "seg":
