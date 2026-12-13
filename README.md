@@ -2,6 +2,8 @@
 
 Windows 上的轻量连点器：单文件 exe，双击就能用，不用装 Python。界面是自绘的 Windows 10 扁平风格，默认竖屏，可以一键切成横屏。
 
+**作者：zxxxxxx　·　辅助 AI：豆包**
+
 ![界面预览](docs/screenshot.png)
 
 ## 更新日志
