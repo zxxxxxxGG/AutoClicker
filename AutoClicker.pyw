@@ -137,6 +137,13 @@ def focus_running_instance():
         if hwnd:
             u32.ShowWindow(hwnd, 5)
             u32.ShowWindow(hwnd, 9)
+            # 上次是"关窗后台运行"退出的，窗口处于隐藏状态，
+            # 光切前台不顶用，必须带 SWP_SHOWWINDOW 让它重新露面
+            try:
+                u32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0,
+                                 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040)
+            except Exception:
+                pass
             u32.SetForegroundWindow(hwnd)
             return True
         time.sleep(0.25)
@@ -873,6 +880,23 @@ class App:
     _EDGE_CURSOR = {"n": "size_ns", "s": "size_ns", "w": "size_we", "e": "size_we",
                     "nw": "size_nwse", "se": "size_nwse",
                     "ne": "size_nesw", "sw": "size_nesw"}
+
+    def _ensure_visible(self):
+        """启动自检：万一窗口没能显示（例如上次收进托盘就退了），强制显形。
+
+        只显示、不抢焦点，免得打断正在做的事。
+        """
+        hwnd = _top_hwnd(self.root)
+        if not hwnd:
+            return
+        try:
+            if not u32.IsWindowVisible(wt.HWND(hwnd)):
+                self.root.deiconify()
+                u32.ShowWindow(wt.HWND(hwnd), 5)
+                u32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0,
+                                 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040)
+        except Exception:
+            pass
 
     def _force_pos(self, x, y):
         """无边框窗口改尺寸后 Tk 常常不应用坐标，这里只补位置。
@@ -2596,6 +2620,7 @@ def main():
     root = tk.Tk()
     app = App(root)
     root.update_idletasks()
+    root.after(900, app._ensure_visible)     # 兜底：窗口没显示出来就强制显示
     if HAS_TRAY:
         root.after(120, app.ensure_tray)
     root.after(260, lambda: app.toast(
