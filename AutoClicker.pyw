@@ -131,22 +131,92 @@ def acquire_single_instance():
         return True
 
 
+SHOW_EVENT = "Local\\AutoClicker_Show_v1"
+
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.CreateEventW.argtypes = (ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)
+kernel32.OpenEventW.restype = ctypes.c_void_p
+kernel32.OpenEventW.argtypes = (wt.DWORD, wt.BOOL, wt.LPCWSTR)
+kernel32.SetEvent.argtypes = (ctypes.c_void_p,)
+kernel32.ResetEvent.argtypes = (ctypes.c_void_p,)
+kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, wt.DWORD)
+kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+kernel32.TerminateProcess.argtypes = (ctypes.c_void_p, wt.UINT)
+
+
+def create_show_event():
+    """正在运行的那一份用这个事件接收"请把窗口显示出来"的请求。"""
+    try:
+        return kernel32.CreateEventW(None, True, False, SHOW_EVENT)
+    except Exception:
+        return None
+
+
+def signal_show():
+    """通知已开着的实例把自己的窗口露出来。"""
+    try:
+        h = kernel32.OpenEventW(0x0002, False, SHOW_EVENT)   # EVENT_MODIFY_STATE
+        if not h:
+            return False
+        kernel32.SetEvent(h)
+        kernel32.CloseHandle(h)
+        return True
+    except Exception:
+        return False
+
+
+def kill_running_instance(hwnd):
+    """万一旧实例连事件都不响应（界面卡死），结束它，让新实例顶上来。"""
+    try:
+        pid = wt.DWORD()
+        u32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        h = kernel32.OpenProcess(0x0001, False, pid.value)   # PROCESS_TERMINATE
+        if h:
+            kernel32.TerminateProcess(h, 0)
+            kernel32.CloseHandle(h)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def focus_running_instance():
-    for _ in range(12):
+    """让已经开着的那一份把窗口显示出来。
+
+    以前是直接对窗口调 ShowWindow：如果那一份刚才是"收进托盘"（界面库认为窗口是隐藏的），
+    外部强行显示会被界面库下一次刷新改回去，用户看到的就是"双击了完全没反应"。
+    现在改成用命名事件通知它自己 deiconify，窗口状态才真正一致。
+    """
+    hwnd = None
+    for _ in range(14):
         hwnd = u32.FindWindowW(None, "连点器")
         if hwnd:
-            u32.ShowWindow(hwnd, 5)
-            u32.ShowWindow(hwnd, 9)
-            # 上次是"关窗后台运行"退出的，窗口处于隐藏状态，
-            # 光切前台不顶用，必须带 SWP_SHOWWINDOW 让它重新露面
-            try:
-                u32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0,
-                                 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0040)
-            except Exception:
-                pass
-            u32.SetForegroundWindow(hwnd)
+            break
+        time.sleep(0.2)
+    if not hwnd:
+        return None                     # 压根没有在跑的实例
+
+    signal_show()
+    deadline = time.time() + 3.5
+    while time.time() < deadline:
+        if u32.IsWindowVisible(wt.HWND(hwnd)):
+            u32.SetForegroundWindow(wt.HWND(hwnd))
             return True
-        time.sleep(0.25)
+        time.sleep(0.15)
+
+    # 事件没被响应（比如跑的是老版本），退一步用系统接口硬来
+    try:
+        u32.ShowWindow(wt.HWND(hwnd), 5)
+        u32.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+        u32.SetWindowPos(wt.HWND(hwnd), wt.HWND(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+        u32.SetForegroundWindow(wt.HWND(hwnd))
+        time.sleep(0.6)
+        if u32.IsWindowVisible(wt.HWND(hwnd)):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -617,6 +687,7 @@ class App:
         self._delay_until = 0.0
         self.zoom = clamp(float(cfg.get("zoom", 1.0) or 1.0), 0.65, 1.8)
         self._zoom_job = None
+        self._show_evt = create_show_event()
         # 窗口手动尺寸（拖拽边缘 / 最大化后），None 表示按屏幕自适应
         self._user_size = None
         self._maximized = False
@@ -2384,6 +2455,14 @@ class App:
                 self._ui_queue.pop(0)()
             except Exception:
                 pass
+        # 又有人双击了 exe：事件被置位，自己把窗口露出来（界面库状态下才可靠）
+        if self._show_evt:
+            try:
+                if kernel32.WaitForSingleObject(self._show_evt, 0) == 0:
+                    kernel32.ResetEvent(self._show_evt)
+                    self.show_window()
+            except Exception:
+                pass
         self._refresh_win_rect()
 
         # 自动主题：跟系统深浅色
@@ -2615,8 +2694,16 @@ def main():
     except Exception:
         pass
     if not acquire_single_instance():
-        focus_running_instance()
-        return
+        result = focus_running_instance()
+        if result is not False:          # True=已叫出来，None=本来就没有实例
+            return
+        # 叫不回来：结束那一份，自己顶上来，保证双击 exe 一定看得到窗口
+        hwnd = u32.FindWindowW(None, "连点器")
+        if hwnd:
+            kill_running_instance(hwnd)
+            time.sleep(1.2)
+        if not acquire_single_instance():
+            return
     root = tk.Tk()
     app = App(root)
     root.update_idletasks()
